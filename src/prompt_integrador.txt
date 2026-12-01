@@ -58,7 +58,7 @@ Tabla **"Decisiones sobre valores faltantes"**, aplicada en este orden:
 
 ## 3. Outliers
 
-Solo una celda Markdown (decisión propia: no se transforman). El largo de la variante, `NumberSubmitters` y `LastEvaluated` tienen extremos biológicamente legítimos: CNV e inversiones de varios Mb, variantes fundadoras como GJB2 c.35del con 94 remitentes, y evaluaciones históricas. No hay valores imposibles (Stop < Start, posiciones fuera del cromosoma, fechas futuras), así que se conservan sin transformar.
+Solo una celda Markdown (decisión propia: no se transforman). El largo de la variante, `NumberSubmitters` y `LastEvaluated` tienen extremos biológicamente legítimos: CNV e inversiones de varios Mb, variantes fundadoras como GJB2 c.35del con 94 remitentes, y evaluaciones históricas. No hay valores imposibles (Stop < Start, posiciones fuera del cromosoma, fechas futuras), así que se conservan sin transformar. Al final de la celda, remitir a los outliers multivariantes de la sección del PCA.
 
 ## 4. Normalización
 
@@ -189,8 +189,18 @@ Sección nueva después del almacén y antes de Streamlit. Sigue la lógica del 
   - Boxplots de PC1 por categoría y por clase.
   - Correlación con `es_patogenica` (≈ −0,62) y tabla por deciles (decil 1: 60 % de patogénicas).
   - Biplot PC1 vs. PC2 con una muestra de 6.000 variantes.
-  - Aclarar la circularidad: la dummy de Patogénica es una de las variables del PCA.
+  - **Circularidad:** explicar que `categoria_Patogénica` es una de las 24 variables con que se arma PC1. Por eso, parte de la correlación entre PC1 y `es_patogenica` (≈ −0,62) existe por construcción. Lo que **no** es circular es dónde cae esa variable: el PCA la ubica en el mismo eje que inserción-deleción y `largo_pb` (varían juntas, r = 0,45 entre indel y Patogénica), y no en una componente propia. La evidencia (remitentes, fenotipos, estrellas) queda en otro eje, PC2. Esa es la parte que aporta información.
   - Limitaciones: PC1 explica solo el 12 %, el PCA lineal sobre dummies es una aproximación (alternativa: MCA) y las variantes sin fecha quedaron afuera.
+- **Outliers multivariantes** (subsección 5 del PCA). Decisión propia: se usa IsolationForest. Los outliers solo se identifican y se grafican; no se elimina ni se modifica nada.
+  - **IsolationForest** (`n_estimators=100`, `contamination=0.001`, `random_state=0`, `n_jobs=-1`) sobre la misma matriz X del PCA. Marca **4.272** variantes (0,1 %). Aclarar que el 0,1 % es una elección y que el método no depende de la escala de las variables.
+  - **Gráficos:**
+    - Histograma del puntaje (escala log) con el umbral.
+    - Hexbin de PC1 vs. PC2 con los outliers en rojo: ocupan los extremos de PC1 negativo y PC2 alto.
+    - Barras de outliers por clase, con el % de cada clase: estructural 1.006 (34 %), repetición 1.162 (3 %), inserción-deleción 1.981 (0,75 %), SNV 123 (< 0,01 %), Otra 0.
+  - **Tablas:**
+    - Composición de los outliers frente al total, por categoría, origen y cromosoma: 54 % patogénicas contra 8 %, 41 % *not provided* contra 1 %, 51 % en cromosomas sexuales contra 4 %.
+    - Las 10 más anómalas: CNV de X e Y, *not provided*, sin estrellas, de 2010–2011.
+  - En la celda Outliers de la limpieza, una línea que remite a esta subsección.
 
 ## 7. Visualización interactiva (Streamlit)
 
