@@ -1,0 +1,257 @@
+# Instrucciones de la IA: prompt integrador
+
+Este prompt reúne, en un solo texto, todas las instrucciones y decisiones que fui dando a la IA durante el trabajo. Con él, otra IA puede reconstruir el cuaderno completo con los mismos resultados. Las decisiones marcadas como **(decisión propia)** las tomé yo después de evaluar las alternativas que me propuso la IA.
+
+---
+
+**Rol y forma de trabajo.** Sos mi asistente para el Trabajo Final de *Introducción a la Ingeniería de Datos*. Vamos a construir **un único cuaderno de Jupyter/Colab** (`notebooks/TrabajoFinal_IID.ipynb`), estrictamente reproducible y documentado con celdas Markdown en español. Cada decisión de imputación, descarte o transformación se justifica en texto. Vos proponés y yo decido: ante cada paso, mostrame evidencia (conteos, tablas) antes de transformar nada. Todo el código va dentro del cuaderno, incluida la app de visualización. El cuaderno tiene que correr en Colab con unos 5 GB de RAM: leé en *streaming*, no agrupes nunca por todas las columnas y evaluá las combinaciones de a una. Las bases se guardan en `../data/processed/` (creá la carpeta con `mkdir(parents=True, exist_ok=True)`).
+
+**Estructura inicial.** Celda 0: badge "Open in Colab" que apunta a `github/yakdudi12/IID/blob/main/notebooks/TrabajoFinal_IID.ipynb`. Celda 1: declaración de uso de IA. Celda 2: referencia a este prompt, guardado aparte en `../src/prompt_integrador.txt` (ruta relativa al cuaderno). Celda 3: `%pip install polars graphviz streamlit scikit-learn matplotlib`.
+
+## 1. Extracción y carga optimizada
+
+- **Fuente cruda y pública:** `https://ftp.ncbi.nlm.nih.gov/pub/clinvar/tab_delimited/archive/variant_summary_2026-10.txt.gz` (unos 450 MB). Se lee directo desde la URL con **polars** en modo *lazy* (decisión propia: polars porque ya lo uso), sin subir archivos.
+- `pl.scan_csv(url, separator="\t", null_values=["na", "-"], infer_schema=False, schema_overrides=...)`, filtro `Assembly == "GRCh38"` (cada variante aparece una vez por ensamblado), `select` de las columnas elegidas y `collect(engine="streaming")`.
+- **Columnas y tipos (*downcasting*):** `#AlleleID` Int32, `VariationID` Int32, `Type` Categorical, `Name` String, `GeneID` Int32, `GeneSymbol` String, `HGNC_ID` String, `ClinicalSignificance` Categorical, `ClinSigSimple` Int8, `LastEvaluated` String (se convierte a Date con el formato `"%b %d, %Y"`), `PhenotypeIDS` String, `PhenotypeList` String, `Origin` Categorical, `OriginSimple` Categorical, `Chromosome` Categorical, `Cytogenetic` Categorical, `Start` Int32, `Stop` Int32, `ReviewStatus` Categorical, `NumberSubmitters` Int16. `Assembly` (Categorical) se usa solo para filtrar.
+- Mostrar `df.glimpse()`, la memoria (`estimated_size('mb')`, unos 870 MB) y `Type.value_counts()`. Resultado esperado: **4.578.190 filas**.
+- Tabla Markdown **"Motivos: columnas descartadas"**, con una justificación por columna: Assembly, nsv/esv, RCVaccession, ChromosomeAccession, ReferenceAllele, AlternateAllele, PositionVCF y sus alelos VCF, Guidelines, TestedInGTR, OtherIDs, SubmitterCategories, columnas somáticas y de oncogenicidad, columnas SCVs* y `RS# (dbSNP)`.
+
+## 2. Valores faltantes
+
+Una sección por paso, cada una con su código y su salida:
+
+1. **Nulls explícitos:** `null_count` transpuesto, con porcentaje y ordenado.
+2. **Nulls ocultos (centinelas):** `GeneID = -1`, `ClinSigSimple = -1`, `NumberSubmitters = 0`, `ClinicalSignificance` en *not provided / no classification for the single variant / no classifications from unflagged records*, `PhenotypeList` compuesta solo de *not provided/not specified*, y `OriginSimple` en *not provided / unknown / not applicable*.
+3. **Co-ocurrencia:** banderas de nulos de ClinSig, Review, ClinSigSimple = -1, Submitters = 0 y fecha. Primero las 2^5 = 32 combinaciones posibles (producto cartesiano de las banderas unido al `group_by`, con 0 en las que no aparecen) y después una matriz todos contra todos (filas en que dos banderas son verdaderas a la vez). Solo 4 combinaciones tienen filas: ClinSig y Review nulos coinciden siempre y están contenidos en ClinSigSimple = -1, que a su vez está contenido en fecha nula. Muestra que el faltante es estructural, y además el origen de las variantes sin clasificación (99 % *not applicable*).
+4. **Faltantes por `Type`:** % de `GeneID = -1`, `Cytogenetic` nulo, `LastEvaluated` nulo y ClinSig nulo.
+5. **¿Se pueden imputar?:** GeneSymbol (0 casos), HGNC_ID (555 nulos, solo 9 imputables), en qué cromosomas falta `Cytogenetic` (MT) y `PhenotypeIDS` nulo con nombre presente (*See cases*).
+
+Tabla **"Decisiones sobre valores faltantes"**, aplicada en este orden:
+
+| # | Caso | Decisión |
+|---|---|---|
+| 1 y 3 | `ClinSigSimple = -1` (sin clasificación germinal, 245.244 filas, incluye las 682 con `NumberSubmitters = 0`) | Descartar filas |
+| 2 | Textos "sin dato" en `ClinicalSignificance` y `ReviewStatus` (más *no classification provided*) | Unificar en **"Sin clasificación"** |
+| 4 | `LastEvaluated` nulo | Mantener NULL; en el DW será el miembro **"Sin fecha"** (clave 0) |
+| 5 | `RS# (dbSNP)` = -1 (36,7 %) | Columna descartada |
+| 6 | `GeneID = -1` (genes superpuestos, CNV de muchos genes, intergénicas) | Descartar filas (decisión propia: se pierde el 0,65 %; la tabla de genes necesita un ID entero válido) |
+| 7 | `HGNC_ID` nulo (genes `LOC…`) | **"Sin Datos"** |
+| 8 | `Cytogenetic` nulo en MT | **"MT"** (faltante estructural) |
+| 9 | `Cytogenetic` nulo fuera de MT | Descartar (3 filas) |
+| 10 | `Chromosome = "Un"` | Conservar por ahora; se descarta en la 1NF |
+| 11 | *not provided / not specified / See cases* e IDs C3661900, CN517202, CN169374 | Una sola clave **C3661900** ("not provided") |
+| 12 | "N conditions" | Clave **MULTIPLE** ("multiple conditions") |
+| 13 | Condición sin ID MedGen | Clave **NO_MEDGEN** ("Sin ID MedGen") |
+| 14 | `PhenotypeList` / `PhenotypeIDS` multivalor | Reemplazar por `PhenotypeKeys` (lista sin repetidos) y tabla `fenotipos` (clave → nombre) |
+| 15 | `OriginSimple` = *not applicable* | Conservar |
+| 16 | `OriginSimple` = *unknown* | Unificar en **"not provided"** |
+| 17 | `Origin` multivalor | Conservar hasta la normalización |
+
+**Algoritmo de fenotipos:**
+- Numerar las filas.
+- Partir nombres e IDs por `|` (registros) y hacer *explode* alineado. Si no hay IDs, poner un string vacío por registro.
+- Partir por `;` (condiciones). Para los ~350 nombres que traen `;` adentro: si hay un solo ID, usar el nombre completo; si no, conservar los IDs sin nombre.
+- Segundo *explode*.
+- Extraer MedGen con `MedGen:([A-Z0-9]+)` y asignar la clave según las reglas 11 a 13.
+- Resultado esperado: 6.222.822 condiciones y **11.731 fenotipos**.
+- `df_limpio` = **4.304.792 filas**, sin nulos salvo `LastEvaluated`.
+
+## 3. Outliers
+
+Solo una celda Markdown (decisión propia: no se transforman). El largo de la variante, `NumberSubmitters` y `LastEvaluated` tienen extremos biológicamente legítimos: CNV e inversiones de varios Mb, variantes fundadoras como GJB2 c.35del con 94 remitentes, y evaluaciones históricas. No hay valores imposibles (Stop < Start, posiciones fuera del cromosoma, fechas futuras), así que se conservan sin transformar.
+
+## 4. Normalización
+
+**1NF:**
+- Tabla de los 6 requisitos: valores atómicos, un solo tipo por columna, sin grupos repetidos, clave primaria, sin filas duplicadas y nombres de columna únicos. Aclarar que la redundancia se resuelve en la 2NF y la 3NF.
+- Transformación:
+  - `PhenotypeKeys` pasa a la tabla `variante_fenotipo(VariationID, PhenotypeKey)` con un *explode*.
+  - Se elimina `Origin`, porque `OriginSimple` es atómica.
+  - Se descartan las filas con `;` en `ClinicalSignificance` o `Cytogenetic` (PAR X/Y, translocaciones) y las de `Chromosome = "Un"`.
+- Resultado esperado: 2.098 filas descartadas, **4.302.694 × 17** y `variante_fenotipo` de 5.936.145 filas.
+
+**Superclaves y claves candidatas:**
+- Tabla Markdown con valores distintos y filas duplicadas para `#AlleleID`, `VariationID`, `Name` (303 duplicadas), el transcrito NM, `Chromosome+Start+Stop+Type`, NM+posición, `Name+Chromosome+Start`, `#AlleleID+Chromosome` y `VariationID+Chromosome`.
+- Código que evalúa una combinación por vez con `is_duplicated()`.
+- Claves candidatas = superclaves mínimas, es decir `#AlleleID` y `VariationID`.
+- **Clave primaria: `VariationID`** (decisión propia: prefiero una PK simple; es el ID público VCV de ClinVar). `#AlleleID` queda como clave alternativa UNIQUE.
+- Verificar los duplicados solo sobre la PK, sin comparar las 17 columnas, para no agotar la memoria.
+
+**2NF:** con una PK de una sola columna no hay dependencias parciales posibles, así que ya se cumple.
+
+**3NF:**
+- Antes se elimina `ClinSigSimple`, que no depende de `ClinicalSignificance`.
+- Se descartan las filas que rompen dependencias:
+  - Banda de otro cromosoma (regex `^(\d+|X|Y|MT)` sobre `Cytogenetic`).
+  - `Name = "Single allele"`.
+  - CNV con número de copias contradictorio (sufijo `)xN`: *gain* con N < 2 o *loss* con N > 2).
+  - Misma posición (`Chromosome, Start, Stop`) con dos bandas.
+  - Después, `Name` duplicado (29).
+- Resultado esperado: **4.302.389 filas** (305 descartadas).
+- Dependencias transitivas: `GeneID → GeneSymbol, HGNC_ID` va a la tabla `gen`, y `Cytogenetic → Chromosome` va a la tabla `banda`.
+- **Genes renombrados** (63): gana el símbolo con `LastEvaluated` más reciente, los que no tienen fecha pierden, y ante un empate gana el más frecuente. Para `HGNC_ID`, el ID real le gana a "Sin Datos".
+- `assert` de unicidad de las claves, y de que `Name` es clave candidata.
+- Resultados esperados: `variante` 4.302.389, `gen` **19.219**, `banda` **908**.
+- **Fenotipos:** *semi-join* de `variante_fenotipo` contra `variante` (**5.935.813** filas). La tabla `fenotipo(PhenotypeKey, nombre)` conserva solo los fenotipos usados (**11.671**). Agregar `assert` de PK, de PK compuesta y de FK.
+
+**Diagrama ER (graphviz):**
+- Nodos `plaintext` con tablas HTML, `rankdir=LR`, fuente Helvetica.
+- Encabezado `lightsteelblue` con el nombre de la tabla y su cantidad de filas, con punto de miles.
+- Tres columnas por fila: marca (PK, UQ, FK o "PK, FK"), nombre de la columna y tipo en `gray40`.
+- Cada relación sale del puerto este de la FK y entra al puerto oeste de la PK (el puerto oeste está en la celda de la marca), con etiquetas N y 1 y sin flecha.
+
+**BCNF y 4NF:** tabla de determinantes por tabla (todos son claves candidatas). Ninguna dependencia multivaluada: `Origin` se eliminó y de los IDs de fenotipo solo se conservó MedGen.
+
+## 5. Base transaccional (SQLite)
+
+- `../data/processed/clinvar_oltp.db`, regenerada desde cero en cada corrida.
+- DDL con PK, PK compuesta, FK y `PRAGMA foreign_keys = ON`:
+  - `gen(GeneID INTEGER PK, GeneSymbol TEXT NOT NULL UNIQUE, HGNC_ID TEXT NOT NULL)`
+  - `banda(Cytogenetic TEXT PK, Chromosome TEXT NOT NULL)`
+  - `fenotipo(PhenotypeKey TEXT PK, nombre TEXT)`
+  - `variante(VariationID PK, AlleleID UNIQUE, Name UNIQUE, Type, GeneID FK, Cytogenetic FK, Start, Stop, ClinicalSignificance, ReviewStatus, OriginSimple, LastEvaluated TEXT ISO nullable, NumberSubmitters)`
+  - `variante_fenotipo(VariationID FK, PhenotypeKey FK, PK compuesta)`
+  - Índices sobre las FK que no cubre ninguna PK.
+- `#AlleleID` se renombra a `AlleleID`. Categorical y Date se convierten a texto (fechas en ISO 8601).
+- `cache_size = -2000000`. Carga con `executemany`, de las tablas referenciadas a las que referencian, en una sola transacción.
+- Verificar los conteos contra los DataFrames y correr `PRAGMA foreign_key_check`.
+- Consulta de prueba: los 10 genes con más patogénicas, uniendo `variante`, `gen` y `banda` (TTN, BRCA2, NF1, …).
+
+## 6. Almacén de datos: copo de nieve
+
+Toda la carga se hace en SQL con `INSERT … SELECT` desde la OLTP, que se adjunta en solo lectura con `ATTACH 'file:…?mode=ro'`. El flujo queda así: fuente → OLTP → DW. Destino: `../data/processed/clinvar_dw.db`.
+
+- **Grano:** una fila por variante.
+- **Claves sustitutas:** todas las dimensiones usan `INTEGER PRIMARY KEY` como clave sustituta, asignada en el orden del `ORDER BY`. La clave natural se conserva como **UNIQUE**.
+- **Jerarquía de ubicación (copo de nieve):** `dim_banda(banda_key, Cytogenetic UNIQUE, brazo, cromosoma_key FK)` → `dim_cromosoma(cromosoma_key, Chromosome UNIQUE, tipo, orden)`.
+  - `tipo`: Autosoma, Sexual (X e Y) o Mitocondrial.
+  - `orden`: 1 a 22, X = 23, Y = 24, MT = 25.
+  - `brazo`: `MT`; `p-q` si la banda contiene p y q; si no, `p` o `q`.
+- **Sentido de la jerarquía:** se lee de lo general a lo particular (Cromosoma ⊃ Brazo ⊃ Banda), pero la FK va de lo particular a lo general: los hechos apuntan a la banda y se sube (*roll-up*) al cromosoma con un JOIN más. Un nivel va en su propia tabla solo si tiene atributos propios (`tipo`, `orden` del cromosoma); `brazo` y `categoria` no los tienen y quedan como columnas. Explicarlo en el Markdown del almacén.
+- **`dim_clasificacion`:** `clasif_key`, `ClinicalSignificance UNIQUE` y `categoria` como columna de texto (*Patogénica, Benigna, VUS, Conflicto, Otra, Sin clasificación*). Sin tabla aparte de categorías (decisión propia: no tiene atributos propios).
+  - Reglas: *Pathogenic%* o *Likely pathogenic%* → Patogénica; *Benign*, *Likely benign*, *Benign/Likely benign* → Benigna; *Uncertain significance%* o *VUS-%* → VUS; *Conflicting%* o *conflicting%* → Conflicto; "Sin clasificación" se mantiene; el resto → Otra.
+- **`dim_gen`:** `gen_key`, `GeneID UNIQUE`, `GeneSymbol`, `HGNC_ID`.
+- **`dim_revision`:** `ReviewStatus UNIQUE` y `estrellas`.
+  - *practice guideline* = 4; *reviewed by expert panel* = 3; *multiple submitters, no conflicts* = 2; *single submitter* = 1; *conflicting classifications* = 1; el resto = 0.
+- **`dim_tipo`:** `Type UNIQUE` y `clase`.
+  - SNV; *Deletion, Duplication, Insertion, Indel* → Inserción-deleción; *Microsatellite* → Repetición; *Inversion* y *copy number loss/gain* → Estructural; *Variation* → Otra.
+- **`dim_origen`:** `OriginSimple UNIQUE`.
+- **`dim_fecha`:** `fecha_key = AAAAMMDD`, `fecha` (TEXT ISO), `anio`, `trimestre`, `mes`, más una fila **0** con NULL para "Sin fecha".
+- **`dim_fenotipo`:** `PhenotypeKey UNIQUE` y `nombre`.
+- **`fact_variante`:**
+  - `VariationID` es la PK y queda como **dimensión degenerada**.
+  - 7 FK, todas NOT NULL.
+  - Medidas:
+    - `n_remitentes`.
+    - `largo_pb = Stop − Start + 1`.
+    - `n_fenotipos` (subconsulta sobre el puente).
+    - `es_patogenica`: 0/1 con `CHECK`, para sumar directamente y obtener proporciones.
+  - `fecha_eval_key = COALESCE(AAAAMMDD, 0)`.
+- **`puente_variante_fenotipo`:** `(VariationID, fenotipo_key)` con PK compuesta, para resolver la relación N:M.
+- **Índices** en cada FK de los hechos y del puente.
+- `PRAGMA foreign_keys = ON`, cache de 2 GB y una sola transacción. Imprimir las filas cargadas por tabla.
+- **Validaciones con ✅:**
+  - Hechos = variantes de la OLTP.
+  - Puente = `variante_fenotipo`.
+  - Igual suma de remitentes.
+  - `n_fenotipos` coincide con el puente.
+  - Fechas nulas → clave 0.
+  - Sin violaciones de FK.
+- `DETACH`.
+- Markdown con la tabla de roles (hechos, dimensiones normalizadas, tiempo, puente) y la tabla de atributos derivados.
+
+**Diagrama del copo de nieve**, generado desde el esquema real con `PRAGMA table_info`, `foreign_key_list` e `index_list`:
+- Colores: hechos `lightsalmon`, puente `khaki`, dimensiones `lightsteelblue`.
+- Marcas **PK** (clave sustituta), **AK** (clave natural: índice UNIQUE con origen `"u"`) y **FK**.
+- Puertos: oeste en la celda de la marca, este en la última celda de la fila.
+- Solo `fact_variante` lleva una 4.ª columna **agregación** (con fila de encabezado *columna / tipo / agregación*): `VariationID` COUNT, `n_remitentes` SUM, `largo_pb` AVG, `n_fenotipos` SUM, `es_patogenica` SUM; las FK quedan vacías. Explicarlo en el Markdown del diagrama.
+- Las FK se recorren en orden inverso (SQLite las devuelve al revés), con `ordering="out"`, `ranksep="1.2"` y `splines="polyline"`, para que las líneas no se crucen ni entren en las tablas.
+- Etiquetas N y 1.
+- Debajo, una consulta analítica por cromosoma que recorre hechos → banda → cromosoma.
+
+## 6b. Análisis multivariante (PCA)
+
+Sección nueva después del almacén y antes de Streamlit. Sigue la lógica del PCA del TP4 de DIAO2A, pero con **scikit-learn** (obligatorio).
+
+- **Datos:** desde `clinvar_dw.db` en solo lectura. Una fila por variante (`fact_variante` con JOIN a las dimensiones). Se excluyen las 30.494 variantes sin fecha (`fecha_eval_key = 0`), porque el PCA necesita filas completas. Quedan **4.271.895**.
+- **Variables:** `n_remitentes`, `largo_pb` y `n_fenotipos` con log10; `estrellas` y `anio` sin transformar; `clase`, `categoria`, `origen` y `cromosoma` (tipo) como dummies. Quedan fuera `es_patogenica` (es la dummy de Patogénica), y gen, banda y cromosoma individual (demasiadas categorías).
+- **Preprocesamiento:** `ColumnTransformer` con `FunctionTransformer(np.log10)` + `StandardScaler`, `StandardScaler`, y `OneHotEncoder(sparse_output=False)` + `StandardScaler`. Se conservan todas las categorías: cada grupo de dummies da un autovalor nulo. Resultado: **24 variables**.
+- **Matriz de correlación:** heatmap anotado con paleta divergente azul–rojo, separadores por grupo y tabla de pares con |r| > 0,3 entre grupos distintos.
+- **PCA completo:** scree con Kaiser y bastón roto, y varianza acumulada con 80 % y 90 % (`PCA(n_components=0.80)`). Tabla de criterios y del espectro, con la variable principal de cada componente y su aporte a λ. Resultado esperado: Kaiser 11, bastón roto 0, 80 % → 13, 90 % → 15.
+- **K = 8** (decisión propia): las componentes con λ claramente > 1. PC9 a PC14 tienen λ ≈ 1 y en su mayoría son una sola dummy rara. Explican el **62,6 %** de la varianza.
+- **Signo de cada componente:** se fija como en el TP4, con la carga de mayor magnitud positiva. Cargas = autovector · √λ. **Heatmap de cargas de PC1 a PC8.**
+- **Lectura de las componentes:**
+  - PC1 (12,3 %): tipo de variante y patogenicidad (SNV/VUS ↔ indel/largo/Patogénica).
+  - PC2 (11,2 %): evidencia (remitentes, fenotipos, estrellas).
+  - PC3: autosoma ↔ sexual. PC4: origen. PC5: Benigna ↔ VUS. PC6: somáticas. PC7: estructurales. PC8: conflicto.
+- **Análisis de PC1:**
+  - Barras de cargas.
+  - Boxplots de PC1 por categoría y por clase.
+  - Correlación con `es_patogenica` (≈ −0,62) y tabla por deciles (decil 1: 60 % de patogénicas).
+  - Biplot PC1 vs. PC2 con una muestra de 6.000 variantes.
+  - Aclarar la circularidad: la dummy de Patogénica es una de las variables del PCA.
+  - Limitaciones: PC1 explica solo el 12 %, el PCA lineal sobre dummies es una aproximación (alternativa: MCA) y las variantes sin fecha quedaron afuera.
+
+## 7. Visualización interactiva (Streamlit)
+
+- La app lee **solo** `clinvar_dw.db`, en modo `?mode=ro` y con `check_same_thread=False`.
+- Vive dentro del cuaderno: una celda de preguntas, y después 10 celdas de código, cada una precedida por su Markdown. La primera es `%%writefile app_clinvar.py` y las siguientes `%%writefile -a app_clinvar.py`. El archivo se escribe junto al cuaderno, porque en Colab `../src` no existe.
+- La ruta del DW es `Path(__file__).resolve().parents[1] / "data/processed/clinvar_dw.db"`.
+- Última celda: lanza `streamlit run` con `subprocess.Popen` (headless, puerto 8501), espera `/_stcore/health` e imprime la URL. En Colab llama a `google.colab.output.serve_kernel_port_as_window(8501)`.
+- **Diseño:**
+  - `layout="wide"` y gráficos Altair.
+  - Números en formato es-AR mediante `config.locale` (decimal `,`, miles `.`).
+  - El color sigue a la entidad, con paletas validadas para daltonismo y una variante para modo claro y otra para oscuro (`st.context.theme.type`):
+    - Clases SNV, Inserción-deleción, Estructural, Repetición, Otra:
+      - Claro: `#2a78d6 #eb6834 #1baf7a #eda100 #e87ba4`.
+      - Oscuro: `#3987e5 #d95926 #199e70 #c98500 #d55181`.
+    - Categorías Patogénica, Conflicto, VUS, Benigna, Otra, Sin clasificación:
+      - Claro: `#e34948 #6250d6 #eda100 #2a78d6 #1baf7a #898781`.
+      - Oscuro: `#e66767 #9085e9 #c98500 #3987e5 #199e70 #898781`.
+  - Cada gráfico lleva tooltip y un desplegable **"Ver datos"** con la tabla.
+  - Barras horizontales con `alt.Step`. En escala log, `stack=None` y `zero=False`.
+- **Datos:**
+  - Un **cubo**: `fact_variante` agrupada por las 6 FK (todas menos fecha), con `COUNT(*)`, y después JOIN a todas las dimensiones del copo (unas 205 mil filas). Columnas: `gen`, `cromosoma`, `orden`, `brazo`, `tipo`, `clase`, `categoria`, `revision`, `estrellas`, `origen`, `variantes`.
+  - Consultas propias para fenotipos (puente), años (`dim_fecha`) y remitentes (1, 2, 3, 4, 5 a 9, 10 o más).
+  - Todo con `st.cache_data`.
+- **Mensaje principal**, arriba de las pestañas, con las cifras calculadas del cubo: *"La mayor parte de ClinVar todavía no tiene una interpretación clínica firme, y cuando la tiene, el tipo de variante anticipa su patogenicidad mucho mejor que el brazo cromosómico donde cae"*. Lo respaldan: % de VUS, % con ≤ 1 estrella, % de patogénicas en inserción-deleción contra SNV, y en brazo p contra q.
+- **Pestañas:**
+  1. **Panorama general:**
+     - Métricas: variantes, genes, fenotipos MedGen (sin las 3 claves especiales), % patogénicas y % VUS.
+     - Variantes por tipo, coloreadas por clase y en escala log activada por defecto.
+     - Significancia clínica.
+     - Fenotipos más comunes: slider de 20, y por defecto se excluyen *not provided*, *multiple conditions* y "sin MedGen".
+     - Remitentes por variante.
+  2. **Cromosomas:**
+     - Barras apiladas verticales, con desglose por clase o categoría, en cantidad o proporción, y orden por número o por cantidad.
+     - Ranking de cromosomas para un `Type` o una categoría elegidos, por cantidad o proporción.
+  3. **Genes:**
+     - Los N genes con más variantes (20 por defecto) en barras apiladas con el mismo desglose.
+     - Ranking por tipo o categoría. Al ordenar por proporción se exige un mínimo de variantes por gen (100 por defecto).
+  4. **Origen, revisión y fechas:**
+     - Origen (log) y su composición clínica al 100 %.
+     - Revisión con estrellas ★/☆.
+     - Genes mejor curados: estrellas promedio o % con ≥ 2 estrellas, con un mínimo de 100 variantes.
+     - Años de última evaluación desde 2010. Se informa aparte cuántas variantes no tienen fecha y cuántas son anteriores a 2010.
+  5. **Patogenicidad:**
+     - Brazo p contra q: métricas y composición al 100 %.
+     - Puntos por cromosoma y brazo. Se omiten los brazos con menos de 500 variantes (21p, Yp, Yq) y se aclara que 13, 14, 15 y 22 son acrocéntricos.
+     - Composición clínica por `Type`, ordenada por % de patogénicas. "Tolerable" = mayor proporción de benignas.
+- **Límites que hay que declarar, no inventar:**
+  - El DW no tiene la fecha de carga a ClinVar, solo `LastEvaluated`. Se grafica igual, con un aviso.
+  - El DW no tiene el total de ClinVar sin filtrar.
+  - El tipo *Variation* (alelos de referencia `c.=` y haplotipos) se deja como está (decisión propia).
+
+**Puntos de control esperados:**
+
+| Etapa | Filas |
+|---|---|
+| Carga | 4.578.190 |
+| Limpieza | 4.304.792 |
+| 1NF | 4.302.694 |
+| 3NF (`variante`) | 4.302.389 |
+| `gen` / `banda` / `fenotipo` | 19.219 / 908 / 11.671 |
+| `variante_fenotipo` | 5.935.813 |
+| DW: `dim_fecha` / `dim_clasificacion` / `dim_cromosoma` | 6.695 / 40 / 25 |
+
+**Cifras del mensaje principal:** 54,7 % VUS, 8,3 % patogénicas.
