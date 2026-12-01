@@ -133,7 +133,7 @@ Toda la carga se hace en SQL con `INSERT … SELECT` desde la OLTP, que se adjun
 - **`dim_gen`:** `gen_key`, `GeneID UNIQUE`, `GeneSymbol`, `HGNC_ID`.
 - **`dim_revision`:** `ReviewStatus UNIQUE` y `estrellas`.
   - *practice guideline* = 4; *reviewed by expert panel* = 3; *multiple submitters, no conflicts* = 2; *single submitter* = 1; *conflicting classifications* = 1; el resto = 0.
-- **`dim_tipo`:** `Type UNIQUE` y `clase`.
+- **`dim_tipo_variante`:** `Type UNIQUE` y `clase`.
   - SNV; *Deletion, Duplication, Insertion, Indel* → Inserción-deleción; *Microsatellite* → Repetición; *Inversion* y *copy number loss/gain* → Estructural; *Variation* → Otra.
 - **`dim_origen`:** `OriginSimple UNIQUE`.
 - **`dim_fecha`:** `fecha_key = AAAAMMDD`, `fecha` (TEXT ISO), `anio`, `trimestre`, `mes`, más una fila **0** con NULL para "Sin fecha".
@@ -164,7 +164,7 @@ Toda la carga se hace en SQL con `INSERT … SELECT` desde la OLTP, que se adjun
 - Colores: hechos `lightsalmon`, puente `khaki`, dimensiones `lightsteelblue`.
 - Marcas **PK** (clave sustituta), **AK** (clave natural: índice UNIQUE con origen `"u"`) y **FK**.
 - Puertos: oeste en la celda de la marca, este en la última celda de la fila.
-- Solo `fact_variante` lleva una 4.ª columna **agregación** (con fila de encabezado *columna / tipo / agregación*): `VariationID` COUNT, `n_remitentes` SUM, `largo_pb` AVG, `n_fenotipos` SUM, `es_patogenica` SUM; las FK quedan vacías. Explicarlo en el Markdown del diagrama.
+- Solo `fact_variante` lleva una 4.ª columna **agregacion** (con fila de encabezado *columna / tipo de dato / agregacion*, sin tilde para que Graphviz no la muestre mal en otros entornos): `VariationID` COUNT, `n_remitentes` SUM, `largo_pb` AVG, `n_fenotipos` SUM, `es_patogenica` SUM; las FK quedan vacías. Explicarlo en el Markdown del diagrama.
 - Las FK se recorren en orden inverso (SQLite las devuelve al revés), con `ordering="out"`, `ranksep="1.2"` y `splines="polyline"`, para que las líneas no se crucen ni entren en las tablas.
 - Etiquetas N y 1.
 - Debajo, una consulta analítica por cromosoma que recorre hechos → banda → cromosoma.
