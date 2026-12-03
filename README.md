@@ -4,7 +4,7 @@ Trabajos prácticos y trabajo final de la materia IID.
 
 ## Trabajo final (ClinVar)
 
-Variantes germinales de ClinVar (`variant_summary` 2026-10, GRCh38): extracción, limpieza, normalización hasta 4NF, base OLTP en SQLite, data warehouse en copo de nieve y visualización interactiva en Streamlit.
+Variantes germinales de ClinVar (`variant_summary` 2026-10, GRCh38): extracción, limpieza, normalización hasta 3NF, base OLTP en SQLite, data warehouse en copo de nieve y visualización interactiva en Streamlit.
 
 **Archivos que forman parte del trabajo final:**
 

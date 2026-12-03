@@ -108,7 +108,7 @@ Solo una celda Markdown (decisión propia: no se transforman). El largo de la va
 - Debajo del título, una leyenda PK / UQ / FK que aclare que la clave alternativa de `mutacion` es la combinación de cuatro columnas.
 - Cada relación sale del puerto este de la FK y entra al puerto oeste de la PK (el puerto oeste está en la celda de la marca), con etiquetas N y 1 y sin flecha.
 
-**BCNF y 4NF:** tabla de determinantes por tabla (todos son claves candidatas): `variante` → `VariationID`, `#AlleleID`; `mutacion` → `MutationID`, `(Type, Start, Stop, Cytogenetic)`. Aclarar que `Name` no es determinante. Ninguna dependencia multivaluada: `Origin` se eliminó y de los IDs de fenotipo solo se conservó MedGen.
+**Alcance:** la normalización llega **hasta 3NF** (decisión propia; la consigna pide como mínimo 2NF). Una celda Markdown "Alcance de la normalización" lo dice, sin análisis de BCNF ni 4NF, y nombra las seis tablas finales. La OLTP se presenta como "el esquema en 3NF".
 
 ## 5. Base transaccional (SQLite)
 
