@@ -86,21 +86,29 @@ Solo una celda Markdown (decisión propia: no se transforman). El largo de la va
   - `Name = "Single allele"`.
   - CNV con número de copias contradictorio (sufijo `)xN`: *gain* con N < 2 o *loss* con N > 2).
   - Misma posición (`Chromosome, Start, Stop`) con dos bandas.
-  - Después, `Name` duplicado (29).
+  - Después, `Name` duplicado (29). Decisión propia: se descartan, pero `Name` **no** es clave candidata (se repite en 303 filas de la 1NF); explicarlo en la tabla de reglas.
 - Resultado esperado: **4.302.389 filas** (305 descartadas).
 - Dependencias transitivas: `GeneID → GeneSymbol, HGNC_ID` va a la tabla `gen`, y `Cytogenetic → Chromosome` va a la tabla `banda`.
+- **Tabla `mutacion`** (decisión propia): `mutacion(MutationID, Type, Start, Stop, Cytogenetic)`, con `MutationID` como clave sustituta creada por el sistema (numerada desde 1 tras ordenar por banda, Start, Stop y Type) y `(Type, Start, Stop, Cytogenetic)` como clave alternativa.
+  - Agrupa qué cambio es y dónde ocurre: en una SNV `Start = Stop` y en el resto el par define el largo.
+  - Aclarar que no es una dependencia funcional estricta: hay 7.629 casos con mismo cromosoma, Start y Type pero distinto Stop.
+  - `variante` guarda solo `MutationID`. `Cytogenetic` sale de `variante`, porque guardarla también ahí sería transitiva (`VariationID → MutationID → Cytogenetic`).
+  - La cadena queda `variante → mutacion → banda`.
+  - `LastEvaluated` y `ReviewStatus` no se separan: no hay dependencia entre ellas (4.648 de 6.694 fechas tienen más de un estado).
 - **Genes renombrados** (63): gana el símbolo con `LastEvaluated` más reciente, los que no tienen fecha pierden, y ante un empate gana el más frecuente. Para `HGNC_ID`, el ID real le gana a "Sin Datos".
-- `assert` de unicidad de las claves, y de que `Name` es clave candidata.
-- Resultados esperados: `variante` 4.302.389, `gen` **19.219**, `banda` **908**.
+- `assert` de unicidad de las claves (incluida la alternativa de `mutacion`), de que toda variante tiene `MutationID` y de que las SNV tienen `Start = Stop`.
+- Resultados esperados: `variante` 4.302.389, `mutacion` **3.914.396**, `gen` **19.219**, `banda` **908**.
 - **Fenotipos:** *semi-join* de `variante_fenotipo` contra `variante` (**5.935.813** filas). La tabla `fenotipo(PhenotypeKey, nombre)` conserva solo los fenotipos usados (**11.671**). Agregar `assert` de PK, de PK compuesta y de FK.
 
 **Diagrama ER (graphviz):**
 - Nodos `plaintext` con tablas HTML, `rankdir=LR`, fuente Helvetica.
 - Encabezado `lightsteelblue` con el nombre de la tabla y su cantidad de filas, con punto de miles.
 - Tres columnas por fila: marca (PK, UQ, FK o "PK, FK"), nombre de la columna y tipo en `gray40`.
+- Marcas: `#AlleleID` y `GeneSymbol` son UQ. `Name` **no** lleva UQ. Relaciones `variante → gen`, `variante → mutacion`, `mutacion → banda`, `variante_fenotipo → variante / fenotipo`.
+- Debajo del título, una leyenda PK / UQ / FK que aclare que la clave alternativa de `mutacion` es la combinación de cuatro columnas.
 - Cada relación sale del puerto este de la FK y entra al puerto oeste de la PK (el puerto oeste está en la celda de la marca), con etiquetas N y 1 y sin flecha.
 
-**BCNF y 4NF:** tabla de determinantes por tabla (todos son claves candidatas). Ninguna dependencia multivaluada: `Origin` se eliminó y de los IDs de fenotipo solo se conservó MedGen.
+**BCNF y 4NF:** tabla de determinantes por tabla (todos son claves candidatas): `variante` → `VariationID`, `#AlleleID`; `mutacion` → `MutationID`, `(Type, Start, Stop, Cytogenetic)`. Aclarar que `Name` no es determinante. Ninguna dependencia multivaluada: `Origin` se eliminó y de los IDs de fenotipo solo se conservó MedGen.
 
 ## 5. Base transaccional (SQLite)
 
@@ -109,17 +117,19 @@ Solo una celda Markdown (decisión propia: no se transforman). El largo de la va
   - `gen(GeneID INTEGER PK, GeneSymbol TEXT NOT NULL UNIQUE, HGNC_ID TEXT NOT NULL)`
   - `banda(Cytogenetic TEXT PK, Chromosome TEXT NOT NULL)`
   - `fenotipo(PhenotypeKey TEXT PK, nombre TEXT)`
-  - `variante(VariationID PK, AlleleID UNIQUE, Name UNIQUE, Type, GeneID FK, Cytogenetic FK, Start, Stop, ClinicalSignificance, ReviewStatus, OriginSimple, LastEvaluated TEXT ISO nullable, NumberSubmitters)`
+  - `mutacion(MutationID INTEGER PK, Type, Start, Stop, Cytogenetic FK → banda)`, con `UNIQUE(Type, Start, Stop, Cytogenetic)`, `CHECK (Start <= Stop)` y `CHECK (Type <> 'single nucleotide variant' OR Start = Stop)`.
+  - `variante(VariationID PK, AlleleID UNIQUE, Name (sin UNIQUE), MutationID FK, GeneID FK, ClinicalSignificance, ReviewStatus, OriginSimple, LastEvaluated TEXT ISO nullable, NumberSubmitters)`
   - `variante_fenotipo(VariationID FK, PhenotypeKey FK, PK compuesta)`
   - Índices sobre las FK que no cubre ninguna PK.
 - `#AlleleID` se renombra a `AlleleID`. Categorical y Date se convierten a texto (fechas en ISO 8601).
 - `cache_size = -2000000`. Carga con `executemany`, de las tablas referenciadas a las que referencian, en una sola transacción.
 - Verificar los conteos contra los DataFrames y correr `PRAGMA foreign_key_check`.
-- Consulta de prueba: los 10 genes con más patogénicas, uniendo `variante`, `gen` y `banda` (TTN, BRCA2, NF1, …).
+- Carga en orden `gen`, `banda`, `mutacion`, `fenotipo`, `variante`, `variante_fenotipo`.
+- Consulta de prueba: los 10 genes con más patogénicas, recorriendo `variante → mutacion → banda` y `variante → gen` (TTN, BRCA2, NF1, …).
 
 ## 6. Almacén de datos: copo de nieve
 
-Toda la carga se hace en SQL con `INSERT … SELECT` desde la OLTP, que se adjunta en solo lectura con `ATTACH 'file:…?mode=ro'`. El flujo queda así: fuente → OLTP → DW. Destino: `../data/processed/clinvar_dw.db`.
+Toda la carga se hace en SQL con `INSERT … SELECT` desde la OLTP, que se adjunta en solo lectura con `ATTACH 'file:…?mode=ro'`. `Type`, `Start`, `Stop` y `Cytogenetic` se leen de `oltp.mutacion` (JOIN por `MutationID`); el esquema del DW no cambia. El flujo queda así: fuente → OLTP → DW. Destino: `../data/processed/clinvar_dw.db`.
 
 - **Grano:** una fila por variante.
 - **Claves sustitutas:** todas las dimensiones usan `INTEGER PRIMARY KEY` como clave sustituta, asignada en el orden del `ORDER BY`. La clave natural se conserva como **UNIQUE**.
@@ -261,6 +271,7 @@ Sección nueva después del almacén y antes de Streamlit. Sigue la lógica del 
 | 1NF | 4.302.694 |
 | 3NF (`variante`) | 4.302.389 |
 | `gen` / `banda` / `fenotipo` | 19.219 / 908 / 11.671 |
+| `mutacion` | 3.914.396 |
 | `variante_fenotipo` | 5.935.813 |
 | DW: `dim_fecha` / `dim_clasificacion` / `dim_cromosoma` | 6.695 / 40 / 25 |
 
